@@ -10,7 +10,7 @@ import {
   type WireRequest,
 } from "./cbor.js";
 import { ConnectionOperations, type CallOptions } from "./connection-operations.js";
-import { ConnectionError, NotSentError } from "./errors.js";
+import { ClientError, ConnectionError, NotSentError } from "./errors.js";
 import {
   CONNECTION_ID,
   FrameDecoder,
@@ -198,18 +198,8 @@ export class Client extends ConnectionOperations {
       this.pending.set(id, waiter);
     });
 
-    try {
-      await this.writeBuffer(frameBytes);
-    } catch (err) {
-      const waiter = this.pending.get(id);
-      if (waiter) {
-        if (waiter.timer) clearTimeout(waiter.timer);
-        this.pending.delete(id);
-      }
-      throw err;
-    }
-
-    const reply = await framePromise;
+    // Together, because both fail if the connection ends before everything is written.
+    const [reply] = await Promise.all([framePromise, this.writeBuffer(frameBytes)]);
     return this.unwrapFrame(reply);
   }
 
@@ -325,12 +315,12 @@ export class Client extends ConnectionOperations {
     });
 
     try {
-      await this.writeBuffer(frameBytes);
-      const reply = await replyPromise;
+      const [reply] = await Promise.all([replyPromise, this.writeBuffer(frameBytes)]);
       sub._acknowledge(this.unwrapFrame(reply));
       return sub;
     } catch (err) {
-      this.pending.delete(id);
+      // Unless the server has refused it, it may send events with this id, which must not be used again.
+      if (!(err instanceof ClientError)) this.shutDown((err as Error).message || "Protocol error");
       if (this.subscriptions.get(id) === sub) {
         this.subscriptions.delete(id);
       }
