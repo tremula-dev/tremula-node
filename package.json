@@ -1,0 +1,34 @@
+{
+  "name": "@tremula/client",
+  "version": "0.1.0",
+  "description": "Official Node.js / TypeScript client for Tremula",
+  "license": "MIT",
+  "author": "Stephen Belanger",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "pnpm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "test:unit": "pnpm run build && tsc -p tsconfig.test.json && node --test dist-test/test/unit.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
