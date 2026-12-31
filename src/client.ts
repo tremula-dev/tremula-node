@@ -92,6 +92,7 @@ export class Client extends ConnectionOperations {
   private readonly decoder = new FrameDecoder();
   private readonly pending = new Map<number, PendingWaiter>();
   private readonly subscriptions = new Map<number, Subscription>();
+  private readonly unsubscribing = new Map<Subscription, Promise<boolean>>();
   private nextId = 1;
   private _closed = false;
   private closeReason: string | null = null;
@@ -336,12 +337,27 @@ export class Client extends ConnectionOperations {
     if (this.subscriptions.get(sub.id) !== sub) {
       return false;
     }
-    const wasActive = (await this.call("unsubscribe", null, sub.id)) as boolean;
-    if (this.subscriptions.get(sub.id) === sub) {
-      this.subscriptions.delete(sub.id);
+    let answer = this.unsubscribing.get(sub);
+    if (!answer) {
+      answer = this.sendUnsubscribe(sub);
+      this.unsubscribing.set(sub, answer);
     }
-    sub._close();
-    return wasActive;
+    return answer;
+  }
+
+  /** The id isn't free until this is answered. Otherwise, it could end another subscription. */
+  private async sendUnsubscribe(sub: Subscription): Promise<boolean> {
+    try {
+      const wasActive = (await this.call("unsubscribe", null, sub.id)) as boolean;
+      sub._ended = true;
+      sub._close();
+      return wasActive;
+    } finally {
+      this.unsubscribing.delete(sub);
+      if (sub._ended && this.subscriptions.get(sub.id) === sub) {
+        this.subscriptions.delete(sub.id);
+      }
+    }
   }
 
   // --- Internal multiplexing ---
@@ -430,7 +446,8 @@ export class Client extends ConnectionOperations {
     const sub = this.subscriptions.get(frame.id);
     if (!sub) return;
     if (isEnd) {
-      this.subscriptions.delete(frame.id);
+      sub._ended = true;
+      if (!this.unsubscribing.has(sub)) this.subscriptions.delete(frame.id);
     }
 
     let event: TremulaEvent;
