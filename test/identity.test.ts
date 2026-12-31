@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import net from "node:net";
+import { after, afterEach, before, describe, it } from "node:test";
+import {
+  Client,
+  ClusterClient,
+  ConnectionOperations,
+  FrameDecoder,
+  FrameFlags,
+  FrameType,
+  TremulaOperations,
+  decodeCbor,
+  encodeCbor,
+  encodeError,
+  encodeFrame,
+  isWriteOp,
+  t,
+  type IdentifiedClient,
+  type IdentifiedClusterClient,
+  type TremulaMap,
+  type TremulaValue,
+} from "../src/index.js";
+
+interface Seen {
+  op: string;
+  path: TremulaValue;
+  value: TremulaValue;
+  opts: TremulaMap;
+  noReply: boolean;
+}
+
+/** Records requests, and answers each with something that the client accepts. */
+class FakeServer {
+  readonly seen: Seen[] = [];
+  /** What to do with the next requests instead. */
+  readonly failures: Array<"TRYAGAIN" | "hang up"> = [];
+  port = 0;
+  private readonly sockets = new Set<net.Socket>();
+  private readonly server = net.createServer((socket) => {
+    this.sockets.add(socket);
+    socket.on("close", () => this.sockets.delete(socket));
+    socket.on("error", () => {});
+    const decoder = new FrameDecoder();
+    socket.on("data", (chunk) => {
+      for (const frame of decoder.push(chunk)) {
+        const [op, path, value, opts] = decodeCbor(frame.payload) as TremulaValue[];
+        const noReply = (frame.flags & FrameFlags.NoReply) !== 0;
+        if (op === "cluster.topology" && opts === undefined) {
+          // The client asks for this itself, on behalf of nobody.
+          socket.write(encodeFrame(FrameType.Response, frame.id, encodeCbor(this.topology())));
+          continue;
+        }
+        this.seen.push({
+          op: op as string,
+          path: path ?? null,
+          value: value ?? null,
+          opts: (opts ?? {}) as TremulaMap,
+          noReply,
+        });
+        const failure = this.failures.shift();
+        if (failure === "hang up") {
+          socket.destroy();
+          return;
+        }
+        if (noReply) continue;
+        socket.write(
+          failure
+            ? encodeFrame(FrameType.Error, frame.id, encodeError(failure, "not now"))
+            : encodeFrame(FrameType.Response, frame.id, encodeCbor(this.answer(op as string))),
+        );
+      }
+    });
+  });
+
+  async start(): Promise<void> {
+    await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
+    this.port = (this.server.address() as net.AddressInfo).port;
+  }
+
+  async stop(): Promise<void> {
+    for (const socket of this.sockets) socket.destroy();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+
+  private answer(op: string): TremulaValue {
+    if (op === "path.prepare") return Buffer.from("PH\0\0\0\x01", "latin1");
+    if (op === "plugin.put") return { digest: "abc" };
+    if (op === "plugin.prune") return { deleted: ["abc"] };
+    return {};
+  }
+
+  private topology(): TremulaMap {
+    return {
+      epoch: 1,
+      slot_count: 256,
+      default_depth: 1,
+      rules: {},
+      nodes: { n1: { name: "n1", host: "127.0.0.1", port: this.port } },
+      slots: Array.from({ length: 256 }, () => ({ primary: "n1", in_sync: [] })),
+    };
+  }
+}
+
+// Arguments for operations that can't be called with ("a.b", "x", 1).
+const ARGUMENTS: Record<string, unknown[]> = {
+  hello: [],
+  flush: [{ consistency: "durable" }],
+  getAs: ["a.b", t.record(t.string())],
+  setAs: ["a.b", "x", t.string()],
+  mergeAs: ["a.b", "x", t.string()],
+  set: ["a.b", 1],
+  merge: ["a.b", { x: 1 }],
+  expire: ["a.b", { ttlMs: 1 }],
+  streamTrim: ["a.b", { maxLen: 1 }],
+  batch: [[{ op: "set", path: "a.b", value: 1 }]],
+  listPush: ["a.b", ["x"]],
+  zsetAdd: ["a.b", "x", 1],
+  incr: ["a.b", 2],
+  decr: ["a.b", 2],
+  callMethod: ["a.b", { x: 1 }],
+  gateCheck: ["a.b", 5],
+  pluginPut: [new Uint8Array([1])],
+  pluginAttach: ["a.*", "x", {}],
+  pluginRollBack: ["a.*", "x"],
+  save: [true],
+  memoryTop: [1],
+};
+
+function methodsOf(type: { prototype: object }): string[] {
+  return Object.getOwnPropertyNames(type.prototype).filter((name) => name !== "constructor");
+}
+
+const SHARED = methodsOf(TremulaOperations);
+const CONNECTION = methodsOf(ConnectionOperations).filter((name) => name !== "call");
+
+async function invoke(target: object, name: string): Promise<void> {
+  const method = (target as Record<string, (...args: unknown[]) => Promise<unknown>>)[name]!;
+  await method.apply(target, ARGUMENTS[name] ?? ["a.b", "x", 1]);
+}
+
+function methodsReachableFrom(object: object): Set<string> {
+  const names = new Set<string>();
+  for (let p = Object.getPrototypeOf(object); p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const name of Object.getOwnPropertyNames(p)) names.add(name);
+  }
+  names.delete("constructor");
+  return names;
+}
+
+describe("withIdentity on the wire", () => {
+  const server = new FakeServer();
+  const ann = { user: "ann", roles: ["a", 1] };
+  let client: Client;
+  let cluster: ClusterClient;
+
+  before(async () => {
+    await server.start();
+    client = await Client.connect({ port: server.port });
+    cluster = await ClusterClient.connect({ seeds: [["127.0.0.1", server.port]] });
+  });
+
+  after(async () => {
+    await client.close();
+    await cluster.close();
+    await server.stop();
+  });
+
+  afterEach(() => {
+    server.seen.length = 0;
+  });
+
+  function take(count: number): Seen[] {
+    assert.equal(server.seen.length, count);
+    return server.seen.splice(0);
+  }
+
+  it("is part of every operation of both clients", async () => {
+    assert.ok(SHARED.length > 90, `only ${SHARED.length} operations`);
+    const cases: Array<[object, object, string[]]> = [
+      [client, client.withIdentity(ann), [...SHARED, ...CONNECTION]],
+      [cluster, cluster.withIdentity(ann), SHARED],
+    ];
+    for (const [plain, view, names] of cases) {
+      for (const name of names) {
+        await invoke(view, name);
+        const [request] = take(1);
+        assert.deepEqual(request!.opts["identity"], ann, name);
+
+        if (name === "clusterTopology") continue;
+        await invoke(plain, name);
+        const [same] = take(1);
+        assert.ok(!("identity" in same!.opts), name);
+        // Otherwise, both are the same.
+        delete request!.opts["identity"];
+        delete request!.opts["write_id"];
+        delete same!.opts["write_id"];
+        assert.deepEqual(request, same, name);
+      }
+    }
+  });
+
+  it("is part of raw calls, pipelines, NO_REPLY requests and subscriptions", async () => {
+    const view = client.withIdentity(ann);
+    await view.call("get", "a", null, null, { params: [1] });
+    await view.request({ op: "get", path: "a" });
+    await view.pipeline([{ op: "get", path: "a" }, { op: "incr", path: "b", opts: { x: 1 } }]);
+    await view.subscribe({ op: "watch", path: "a" });
+    await view.sendNoReply("incr", "a", 2, { consistency: "eventual" });
+    await view.sendNoReply("incr", "a");
+    await view.ping();
+    const seen = take(8);
+    for (const request of seen) assert.deepEqual(request.opts["identity"], ann, request.op);
+    assert.deepEqual(seen[0]!.opts["params"], [1]);
+    assert.equal(seen[3]!.opts["x"], 1);
+    assert.deepEqual(seen.map((r) => r.noReply), [false, false, false, false, false, true, true, false]);
+    assert.equal(seen[5]!.value, 2);
+    assert.equal(seen[5]!.opts["consistency"], "eventual");
+
+    const clustered = cluster.withIdentity(ann);
+    await clustered.call("get", "a");
+    await clustered.request({ op: "set", path: "a", value: 1 });
+    await clustered.pipeline([
+      { op: "get", path: "a" },
+      { op: "set", path: "b", value: 1 },
+      { op: "call", path: "c.go" },
+    ]);
+    for (const request of take(5)) {
+      assert.deepEqual(request.opts["identity"], ann, request.op);
+      assert.equal("write_id" in request.opts, isWriteOp(request.op), request.op);
+    }
+  });
+
+  it("belongs to a batch as a whole", async () => {
+    for (const view of [client.withIdentity(ann), cluster.withIdentity(ann)]) {
+      await view.batch([{ op: "set", path: "a.b", value: 1 }], { guards: [{ path: "a.c" }] });
+      const [batch] = take(1);
+      assert.deepEqual(batch!.opts["identity"], ann);
+      assert.deepEqual(batch!.value, [["set", "a.b", 1]]);
+    }
+  });
+
+  it("stays when a cluster client repeats a request", async () => {
+    const view = cluster.withIdentity("ann");
+    for (const failure of ["TRYAGAIN", "hang up"] as const) {
+      const actions = [
+        () => view.get("a"),
+        () => view.set("a", 1),
+        () => view.callMethod("a.go"),
+        () => view.pipeline([{ op: "set", path: "a", value: 1 }]),
+      ];
+      for (const [i, action] of actions.entries()) {
+        server.failures.push(failure);
+        await action();
+        const [first, second] = take(2);
+        assert.equal(first!.opts["identity"], "ann");
+        assert.deepEqual(second, first);
+        assert.equal("write_id" in first!.opts, i > 0);
+      }
+    }
+  });
+
+  it("can't be replaced by an option, nor by changing what was passed", async () => {
+    const identity = { user: "ann" };
+    const view = client.withIdentity(identity);
+    const clustered = cluster.withIdentity(identity);
+    identity.user = "root";
+    for (const other of ["bob", null, undefined]) {
+      const opts = { identity: other } as TremulaMap;
+      await view.call("get", "a", null, opts);
+      await view.request({ op: "get", path: "a", opts });
+      await view.pipeline([{ op: "get", path: "a", opts }]);
+      await view.subscribe({ op: "watch", path: "a", opts });
+      await view.sendNoReply("get", "a", null, opts);
+      await view.ping();
+      await clustered.call("get", "a", null, opts);
+      await clustered.request({ op: "set", path: "a", value: 1, opts });
+      await clustered.pipeline([{ op: "get", path: "a", opts }]);
+      for (const request of take(9)) assert.deepEqual(request.opts["identity"], { user: "ann" });
+      assert.deepEqual(opts, { identity: other });
+    }
+  });
+
+  it("must not be null or undefined, but can be anything else", async () => {
+    for (const nobody of [null, undefined]) {
+      assert.throws(() => client.withIdentity(nobody as never), TypeError);
+      assert.throws(() => cluster.withIdentity(nobody as never), TypeError);
+    }
+    for (const identity of ["", 0, false, 1.5, new Uint8Array([1]), new Date(0), [], {}, new Set(["a"])]) {
+      await client.withIdentity(identity).get("a");
+      assert.deepEqual(encodeCbor(take(1)[0]!.opts["identity"]!), encodeCbor(identity));
+    }
+  });
+
+  it("keeps views apart, also at the same time", async () => {
+    await Promise.all(
+      Array.from({ length: 30 }, (_, i) => {
+        const who = i % 3 === 0 ? client : client.withIdentity(i % 3);
+        return who.get(`k${i}`);
+      }),
+    );
+    for (const request of take(30)) {
+      const i = Number((request.path as string).slice(1));
+      assert.equal(request.opts["identity"], i % 3 === 0 ? undefined : i % 3);
+    }
+  });
+
+  it("has nothing on the view that would work without it or end the connection", () => {
+    const view: IdentifiedClient = client.withIdentity("ann");
+    const own = ["call", "request", "subscribe", "pipeline", "sendNoReply", "unsubscribe"];
+    assert.deepEqual(methodsReachableFrom(view), new Set([...SHARED, ...CONNECTION, ...own]));
+    const clustered: IdentifiedClusterClient = cluster.withIdentity("ann");
+    assert.deepEqual(methodsReachableFrom(clustered), new Set([...SHARED, "call", "request", "pipeline"]));
+    for (const object of [view, clustered]) assert.deepEqual(Object.keys(object), []);
+  });
+
+  it("sends only what is given for plugins, calls and gate checks", async () => {
+    await client.pluginAttach("a.*", "x");
+    await client.pluginAttach("a.*", "x", {
+      component: "c",
+      settings: "s",
+      report: true,
+      instructions: 5,
+      isolated: false,
+      force: true,
+    });
+    await client.pluginAttach("a.*", "x", { report: false, force: false });
+    await client.pluginRollBack("a.*", "x");
+    await client.pluginRollBack("a.*", "x", { force: true });
+    await client.pluginDetach("a.*", "x");
+    const base = { pattern: "a.*", name: "x" };
+    assert.deepEqual(
+      take(6).map((r) => [r.op, r.path, r.value, r.opts]),
+      [
+        ["plugin.attach", null, null, base],
+        ["plugin.attach", null, null, { ...base, component: "c", settings: "s", mode: "report", instructions: 5, isolated: false, force: true }],
+        ["plugin.attach", null, null, { ...base, mode: "enforce" }],
+        ["plugin.attach", null, null, { ...base, former: true }],
+        ["plugin.attach", null, null, { ...base, former: true, force: true }],
+        ["plugin.detach", null, null, base],
+      ],
+    );
+
+    assert.equal(await client.pluginPut(new Uint8Array([1, 2])), "abc");
+    assert.deepEqual(await client.pluginPrune(), ["abc"]);
+    await client.gateCheck();
+    await client.callMethod("a.b.go");
+    await client.callMethod("a.b.go", { n: 1 }, { consistency: "eventual" });
+    assert.deepEqual(
+      take(5).slice(2).map((r) => [r.op, r.path, r.value, r.opts]),
+      [
+        ["gate.check", ".", null, { examples: 20 }],
+        ["call", "a.b.go", null, {}],
+        ["call", "a.b.go", { n: 1 }, { consistency: "eventual" }],
+      ],
+    );
+  });
+});

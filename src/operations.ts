@@ -150,6 +150,30 @@ export interface IndexQueryOptions extends ReadOptions {
   includeValues?: boolean;
 }
 
+export interface CallMethodOptions {
+  consistency?: WriteConsistency;
+}
+
+export interface PluginAttachOptions {
+  /** Hash of the component from `pluginPut`. Without it, everything that isn't given stays as it is. */
+  component?: string;
+  /** Hash of the settings from `pluginPut`. */
+  settings?: string;
+  /** Whether it only counts what it would refuse (`true`), or refuses it (`false`). */
+  report?: boolean;
+  /** How many instructions a call may take. */
+  instructions?: number;
+  /** Whether each call gets a memory of its own. */
+  isolated?: boolean;
+  /** Attach it even if it would refuse what is there already. */
+  force?: boolean;
+}
+
+export interface PluginRollBackOptions {
+  /** Go back even if the former version would refuse what is there already. */
+  force?: boolean;
+}
+
 function buildCommonOpts(
   opts?: { consistency?: string; params?: TremulaValue[] },
 ): TremulaMap | undefined {
@@ -188,13 +212,8 @@ export abstract class TremulaOperations {
     return this.call("ping", null, msg);
   }
 
-  async hello(token?: string): Promise<TremulaMap> {
-    const opts = token !== undefined ? { token } : undefined;
-    return (await this.call("hello", null, undefined, opts)) as TremulaMap;
-  }
-
-  async auth(token: string): Promise<TremulaMap> {
-    return (await this.call("auth", null, token)) as TremulaMap;
+  async hello(): Promise<TremulaMap> {
+    return (await this.call("hello")) as TremulaMap;
   }
 
   async info(): Promise<TremulaMap> {
@@ -209,8 +228,8 @@ export abstract class TremulaOperations {
     return Number(await this.call("dbsize"));
   }
 
-  async flush(): Promise<boolean> {
-    return (await this.call("flush")) as boolean;
+  async flush(opts?: Pick<WriteOptions, "consistency">): Promise<boolean> {
+    return (await this.call("flush", null, undefined, buildCommonOpts(opts))) as boolean;
   }
 
   async save(all = false): Promise<number> {
@@ -930,5 +949,89 @@ export abstract class TremulaOperations {
     const wireOpts: TremulaMap = { ...(buildCommonOpts(opts) ?? {}), name };
     if (opts?.includeValues) wireOpts["include_values"] = true;
     return this.call("index.query", null, value, wireOpts);
+  }
+  // --- Objects ---
+
+  /**
+   * Has an object do something. `path` ends with the name of the method. Unless `consistency` says something
+   * else, this waits in a cluster until the effects are durable.
+   *
+   * Rejects with a `ClientError` with the code `REFUSED` if the method returned an error. Nothing has changed then.
+   */
+  callMethod<T = TremulaValue>(
+    path: string,
+    args?: TremulaMap | null,
+    opts?: CallMethodOptions,
+  ): Promise<T> {
+    return this.call("call", path, args, buildCommonOpts(opts)) as Promise<T>;
+  }
+
+  /**
+   * Asks the gates whether what is at `path` already would be accepted. Changes nothing.
+   */
+  async gateCheck(path = ".", examples = 20): Promise<TremulaMap> {
+    return (await this.call("gate.check", path, undefined, { examples })) as TremulaMap;
+  }
+
+  // --- Plugins ---
+
+  /**
+   * Uploads a component or its settings. Resolves to the hash that `pluginAttach` needs.
+   */
+  async pluginPut(bytes: Uint8Array): Promise<string> {
+    return ((await this.call("plugin.put", null, bytes)) as TremulaMap)["digest"] as string;
+  }
+
+  /**
+   * Attaches a component to the objects at `pattern`, or replaces the one with the same pattern and name.
+   *
+   * Resolves once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that
+   * is there already is checked first. If any of that is refused, this rejects with a `ClientError` with the code
+   * `INVALIDDATA` and changes nothing, unless `force` is true.
+   */
+  async pluginAttach(
+    pattern: string,
+    name: string,
+    opts: PluginAttachOptions = {},
+  ): Promise<TremulaMap> {
+    const wireOpts: TremulaMap = { pattern, name };
+    if (opts.component != null) wireOpts["component"] = opts.component;
+    if (opts.settings != null) wireOpts["settings"] = opts.settings;
+    if (opts.report != null) wireOpts["mode"] = opts.report ? "report" : "enforce";
+    if (opts.instructions != null) wireOpts["instructions"] = opts.instructions;
+    if (opts.isolated != null) wireOpts["isolated"] = opts.isolated;
+    if (opts.force) wireOpts["force"] = true;
+    return (await this.call("plugin.attach", null, undefined, wireOpts)) as TremulaMap;
+  }
+
+  /**
+   * Goes back to the version of a plugin that was there before. Doing it twice leads back.
+   */
+  async pluginRollBack(
+    pattern: string,
+    name: string,
+    opts: PluginRollBackOptions = {},
+  ): Promise<TremulaMap> {
+    const wireOpts: TremulaMap = { pattern, name, former: true };
+    if (opts.force) wireOpts["force"] = true;
+    return (await this.call("plugin.attach", null, undefined, wireOpts)) as TremulaMap;
+  }
+
+  async pluginDetach(pattern: string, name: string): Promise<TremulaMap> {
+    return (await this.call("plugin.detach", null, undefined, { pattern, name })) as TremulaMap;
+  }
+
+  /**
+   * What is attached, and which nodes can use it.
+   */
+  async pluginList(): Promise<TremulaMap> {
+    return (await this.call("plugin.list")) as TremulaMap;
+  }
+
+  /**
+   * Deletes components and settings that aren't attached, and weren't until the last change. Resolves to their hashes.
+   */
+  async pluginPrune(): Promise<string[]> {
+    return ((await this.call("plugin.prune")) as TremulaMap)["deleted"] as string[];
   }
 }

@@ -9,7 +9,8 @@ import {
   type TremulaValue,
   type WireRequest,
 } from "./cbor.js";
-import { ConnectionError, NotSentError, ProtocolError } from "./errors.js";
+import { ConnectionOperations, type CallOptions } from "./connection-operations.js";
+import { ConnectionError, NotSentError } from "./errors.js";
 import {
   CONNECTION_ID,
   FrameDecoder,
@@ -18,8 +19,11 @@ import {
   encodeFrame,
   type Frame,
 } from "./frame.js";
-import { TremulaOperations, type PathArg } from "./operations.js";
+import { IdentifiedClient, type IdentityValue } from "./identified-client.js";
+import type { PathArg } from "./operations.js";
 import { Subscription, type TremulaEvent } from "./subscription.js";
+
+export type { CallOptions } from "./connection-operations.js";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 7420;
@@ -42,12 +46,6 @@ export interface ClientOptions {
   connectTimeoutMs?: number;
 }
 
-export interface CallOptions {
-  forwarded?: boolean;
-  timeoutMs?: number;
-  params?: TremulaValue[];
-}
-
 interface PendingWaiter {
   resolve: (frame: Frame) => void;
   reject: (err: Error) => void;
@@ -60,7 +58,7 @@ interface PendingWaiter {
  * A single connection can run concurrent requests, coalesced pipelines, and live
  * push subscriptions (`watch`, `streamFollow`, `liveQuery`) simultaneously.
  */
-export class Client extends TremulaOperations {
+export class Client extends ConnectionOperations {
   private readonly socket: net.Socket | tls.TLSSocket;
   private readonly decoder = new FrameDecoder();
   private readonly pending = new Map<number, PendingWaiter>();
@@ -118,6 +116,17 @@ export class Client extends TremulaOperations {
     return Client.connect({ ...options, path: socketPath });
   }
 
+  /**
+   * This client on behalf of somebody who uses the application, such as `{ user: 17 }`. What that means is
+   * up to the gates of the server. It uses the same connection.
+   *
+   * Throws if there is no identity: a request without one is from the application itself, which may do
+   * everything that its token allows.
+   */
+  withIdentity(identity: IdentityValue): IdentifiedClient {
+    return new IdentifiedClient(this, identity);
+  }
+
   get closed(): boolean {
     return this._closed;
   }
@@ -126,21 +135,13 @@ export class Client extends TremulaOperations {
     this.shutDown("Client is closed");
   }
 
-  override call(
-    op: string,
-    path?: PathArg | null,
-    value?: TremulaValue,
-    opts?: TremulaMap | null,
-    callOpts?: CallOptions,
-  ): Promise<TremulaValue> {
-    let mergedOpts = opts ?? undefined;
-    if (callOpts?.params !== undefined) {
-      mergedOpts = { ...(mergedOpts ?? {}), params: callOpts.params };
-    }
-    return this.request(
-      { op, path: path ?? undefined, value, opts: mergedOpts },
-      callOpts,
-    );
+  override async hello(token?: string): Promise<TremulaMap> {
+    const opts = token !== undefined ? { token } : undefined;
+    return (await this.call("hello", null, undefined, opts)) as TremulaMap;
+  }
+
+  async auth(token: string): Promise<TremulaMap> {
+    return (await this.call("auth", null, token)) as TremulaMap;
   }
 
   /**
@@ -181,17 +182,6 @@ export class Client extends TremulaOperations {
 
     const reply = await framePromise;
     return this.unwrapFrame(reply);
-  }
-
-  /**
-   * Prepares a path template (string or compiled Binary Path IR bytes) on this connection
-   * and returns a 6-byte `"PH"` prepared handle reusable across subsequent calls.
-   */
-  async preparePath(path: PathArg): Promise<Buffer> {
-    const res = await this.call("path.prepare", path);
-    if (Buffer.isBuffer(res)) return res;
-    if (res instanceof Uint8Array) return Buffer.from(res);
-    throw new ProtocolError("path.prepare did not return handle bytes");
   }
 
   /**
@@ -269,18 +259,6 @@ export class Client extends TremulaOperations {
   }
 
   // --- Live Push Subscriptions ---
-
-  watch(path = ".", bufferSize = 64): Promise<Subscription> {
-    return this.subscribe({ op: "watch", path }, bufferSize);
-  }
-
-  streamFollow(path: string, after = "$", bufferSize = 64): Promise<Subscription> {
-    return this.subscribe({ op: "stream.follow", path, opts: { after } }, bufferSize);
-  }
-
-  liveQuery(queryPath: string, bufferSize = 64): Promise<Subscription> {
-    return this.subscribe({ op: "live_query", path: queryPath }, bufferSize);
-  }
 
   async subscribe(
     req: WireRequest,
