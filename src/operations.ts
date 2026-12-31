@@ -155,9 +155,9 @@ export interface CallMethodOptions {
 }
 
 export interface PluginAttachOptions {
-  /** Hash of the component from `pluginPut`. Without it, everything that isn't given stays as it is. */
+  /** Hash of the component from `pluginPut`. Everything that isn't given stays as it is, also with a new component. */
   component?: string;
-  /** Hash of the settings from `pluginPut`. */
+  /** Hash of the settings from `pluginPut`. An empty text removes them. */
   settings?: string;
   /** Whether it only counts what it would refuse (`true`), or refuses it (`false`). */
   report?: boolean;
