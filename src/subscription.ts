@@ -32,6 +32,8 @@ export class Subscription implements AsyncIterable<TremulaEvent> {
   private readonly waiters: Waiter[] = [];
   private _closed = false;
   private _lagged = false;
+  /** Whether the server sends nothing more. @internal */
+  _ended = false;
   private readonly onUnsubscribe: (sub: Subscription) => Promise<boolean>;
 
   constructor(

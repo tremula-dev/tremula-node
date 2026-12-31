@@ -561,6 +561,56 @@ describe("ClusterClient and what must not be repeated", () => {
     }
   });
 
+  it("frees the id of a lagging subscription once unsubscribe is answered", async () => {
+    for (const end of [false, true]) {
+      let socket!: net.Socket;
+      const seen: Array<{ id: number; op: TremulaValue }> = [];
+      const manual = net.createServer((s) => {
+        socket = s;
+        s.on("error", () => {});
+        const decoder = new FrameDecoder();
+        s.on("data", (chunk) => {
+          for (const { id, payload } of decoder.push(chunk)) {
+            const [op] = decodeCbor(payload) as TremulaValue[];
+            seen.push({ id, op: op! });
+            if (op !== "unsubscribe") {
+              s.write(encodeFrame(FrameType.Response, id, encodeCbor({})));
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => manual.listen(0, "127.0.0.1", resolve));
+      const { port } = manual.address() as net.AddressInfo;
+      const client = await Client.connect({ host: "127.0.0.1", port });
+      try {
+        const sub = await client.subscribe({ op: "watch", path: "a" }, 1);
+        const event = encodeCbor({ event: "change" });
+        for (let i = 0; i < 3; i++) socket.write(encodeFrame(FrameType.Push, sub.id, event));
+        while (seen.length < 2) await new Promise((resolve) => setTimeout(resolve, 2));
+        const { id, op } = seen[1]!;
+        assert.equal(op, "unsubscribe");
+        assert.ok(sub.lagged);
+        // The server has ended it at the same time.
+        if (end) {
+          socket.write(encodeFrame(FrameType.Push, sub.id, event, FrameFlags.EndOfStream));
+        }
+
+        const inner = client as unknown as { nextId: number };
+        for (const free of [false, true]) {
+          if (free) socket.write(encodeFrame(FrameType.Response, id, encodeCbor(!end)));
+          // Once this is answered, so is what was sent before.
+          await client.get("b");
+          inner.nextId = sub.id;
+          await client.get("b");
+          assert.equal(seen.at(-1)!.id === sub.id, free);
+        }
+      } finally {
+        await client.close();
+        manual.close();
+      }
+    }
+  });
+
   it("ends the connection if it can't tell whether there is a subscription", async () => {
     const broken = net.createServer((socket) => {
       socket.on("error", () => {});
