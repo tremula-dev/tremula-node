@@ -116,7 +116,18 @@ export {
   type TsAggregateOptions,
   type BitCountOptions,
   type IndexQueryOptions,
+  type CallMethodOptions,
+  type PluginAttachOptions,
+  type PluginRollBackOptions,
 } from "./operations.js";
+
+export { ConnectionOperations } from "./connection-operations.js";
+
+export {
+  IdentifiedClient,
+  IdentifiedClusterClient,
+  type IdentityValue,
+} from "./identified-client.js";
 
 export {
   DEFAULT_HOST,

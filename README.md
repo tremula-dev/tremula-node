@@ -86,6 +86,35 @@ const batch = await cluster.pipeline([
 await cluster.close();
 ```
 
+## Identities, Methods and Plugins
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```ts
+const ada = client.withIdentity({ user: 17 });
+await ada.get("orders.1"); // rejects with a ClientError with the code DENIED if that isn't for them
+```
+
+The identity can be anything that CBOR has, and only the gates know what it means. A request without one is from the application itself, so `withIdentity(null)` throws. The view uses the same connections, and has all operations, pipelines, and subscriptions, but it can't be closed.
+
+Objects can have methods, whose errors have the code `REFUSED`:
+
+```ts
+await client.callMethod("sales.shoes.reserve", { quantity: 2 });
+```
+
+Attaching such a gate, or another component, to objects on all nodes, while they are in use:
+
+```ts
+const order = await client.pluginPut(await readFile("order.wasm"));
+await client.pluginAttach("orders.*", "order", { component: order, report: true }); // only counts what it would refuse
+await client.gateCheck("orders"); // what it would refuse of what is there already
+await client.pluginAttach("orders.*", "order", { report: false }); // rejects if there is anything like that
+await client.pluginRollBack("orders.*", "order");
+```
+
+`pluginDetach`, `pluginList` and `pluginPrune` do the rest. All of this works the same with `ClusterClient`.
+
 ## Object Mapping & Schema Validation
 
 Both `Client` and `ClusterClient` support three zero-dependency ways to map typed TypeScript objects:
@@ -157,7 +186,7 @@ pnpm run build
 pnpm test
 ```
 
-Set `TREMULA_BIN=/path/to/tremula` to run the live standalone and 3-node cluster integration tests (skipped automatically if the binary is not found).
+Set `TREMULA_BIN=/path/to/tremula` to run the live standalone and 3-node cluster integration tests (skipped automatically if the binary is not found). Those of gates and plugins use the components in `test/fixtures`, which are from `spec/objects` of the server.
 
 ## License
 

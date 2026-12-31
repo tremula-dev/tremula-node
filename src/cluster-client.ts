@@ -3,6 +3,7 @@ import type tls from "node:tls";
 import type { TremulaArray, TremulaMap, TremulaValue, WireRequest } from "./cbor.js";
 import { Client } from "./client.js";
 import { ClientError, ConnectionError, NotSentError, TremulaError } from "./errors.js";
+import { IdentifiedClusterClient, type IdentityValue } from "./identified-client.js";
 import { TremulaOperations, type PathArg } from "./operations.js";
 import { ShardRouter } from "./router.js";
 
@@ -40,6 +41,7 @@ export const WRITE_OPS: ReadonlySet<string> = new Set([
   "ts.add",
   "bit.set",
   "bit.op",
+  "call",
   "batch",
   "flush",
   "del",
@@ -318,6 +320,17 @@ export class ClusterClient extends TremulaOperations {
     }
   }
 
+  /**
+   * This client on behalf of somebody who uses the application, such as `{ user: 17 }`. What that means is
+   * up to the gates of the server. It uses the same connections.
+   *
+   * Throws if there is no identity: a request without one is from the application itself, which may do
+   * everything that its token allows.
+   */
+  withIdentity(identity: IdentityValue): IdentifiedClusterClient {
+    return new IdentifiedClusterClient(this, identity);
+  }
+
   get closed(): boolean {
     return this._closed;
   }
@@ -456,6 +469,15 @@ export class ClusterClient extends TremulaOperations {
       });
     this.refreshing = p;
     return p;
+  }
+
+  override async hello(token?: string): Promise<TremulaMap> {
+    const opts = token !== undefined ? { token } : undefined;
+    return (await this.call("hello", null, undefined, opts)) as TremulaMap;
+  }
+
+  async auth(token: string): Promise<TremulaMap> {
+    return (await this.call("auth", null, token)) as TremulaMap;
   }
 
   override call(
