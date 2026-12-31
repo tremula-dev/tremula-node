@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type tls from "node:tls";
 import type { TremulaArray, TremulaMap, TremulaValue, WireRequest } from "./cbor.js";
-import { Client } from "./client.js";
+import { Client, decidingError, type PipelineOutcome } from "./client.js";
 import { ClientError, ConnectionError, NotSentError, TremulaError } from "./errors.js";
 import { IdentifiedClusterClient, type IdentityValue } from "./identified-client.js";
 import { TremulaOperations, type PathArg } from "./operations.js";
@@ -61,6 +61,15 @@ export const WRITE_OPS: ReadonlySet<string> = new Set([
 
 export function isWriteOp(op: string): boolean {
   return WRITE_OPS.has(op);
+}
+
+/**
+ * Whether a request goes back to the former version of a plugin. Doing that twice leads back, and there is no
+ * `write_id` for it, so it must not be repeated once it may have been sent.
+ */
+function isRollBack(req: WireRequest): boolean {
+  const former = req.opts?.["former"];
+  return req.op === "plugin.attach" && former !== undefined && former !== null && former !== false;
 }
 
 /**
@@ -178,6 +187,7 @@ class PeerPool {
   private readonly token: string | undefined;
   private readonly tlsOpts: boolean | tls.ConnectionOptions | undefined;
   private readonly connectTimeoutMs: number;
+  private closed = false;
 
   constructor(
     token?: string,
@@ -190,6 +200,7 @@ class PeerPool {
   }
 
   async get(node: NodeInfo): Promise<Client> {
+    if (this.closed) throw new NotSentError("ClusterClient is closed");
     let entry = this.peers.get(node.id);
     if (!entry) {
       entry = { client: null, connecting: null };
@@ -248,7 +259,9 @@ class PeerPool {
     }
   }
 
+  /** For good. */
   closeAll(): void {
+    this.closed = true;
     this.keepOnly(new Set());
   }
 }
@@ -271,6 +284,8 @@ export class ClusterClient extends TremulaOperations {
   private readonly nilWriteIds: WriteIds;
   private readonly failedNodes = new Map<string, number>();
   private readonly outstanding = new Set<{ since: number }>();
+  // Errors of requests that had no connection.
+  private readonly unsent = new WeakSet<object>();
 
   private snapshot: TopologySnapshot;
   private refreshing: Promise<void> | null = null;
@@ -511,16 +526,16 @@ export class ClusterClient extends TremulaOperations {
         const node = this.target(snap, req, slot, false);
         return await this.sendTo(node, (client) => client.request(req));
       } catch (err) {
-        if (this.isTryAgain(err) && attempts < READ_ATTEMPTS) {
-          await this.tryElsewhere(attempts);
-          continue;
+        if (
+          !this.isTemporary(err) ||
+          this._closed ||
+          attempts >= READ_ATTEMPTS ||
+          (isRollBack(req) && !this.isUnsent(err))
+        ) {
+          throw err;
         }
-        if (this.isConnectionFailure(err) && attempts < READ_ATTEMPTS) {
-          await this.tryElsewhere(attempts);
-          continue;
-        }
-        throw err;
       }
+      await this.tryElsewhere(attempts);
     }
   }
 
@@ -557,6 +572,7 @@ export class ClusterClient extends TremulaOperations {
     const initialSnap = this.snapshot;
     const initialSlots = requests.map((r) => this.slotOf(r, initialSnap.router));
     let remaining = requests.map((_, idx) => idx);
+    let failure: Error | null = null;
 
     await this.withWriteIds(requests, initialSlots, async (identified) => {
       await this.repeatUntilDone(async () => {
@@ -565,13 +581,16 @@ export class ClusterClient extends TremulaOperations {
           cur.router === initialSnap.router
             ? initialSlots
             : requests.map((r) => this.slotOf(r, cur.router));
-        const { failedIndices, temporaryError } = await this.runPipelineGroups(
+        const { failedIndices, temporaryError, finalError } = await this.runPipelineGroups(
           cur,
           identified,
           curSlots,
           remaining,
           results,
         );
+        // Not thrown here, because even TRYAGAIN can be final.
+        failure = finalError;
+        if (finalError) return;
         remaining = failedIndices;
         if (temporaryError) {
           throw temporaryError;
@@ -579,6 +598,7 @@ export class ClusterClient extends TremulaOperations {
       });
     });
 
+    if (failure) throw failure;
     return results;
   }
 
@@ -588,7 +608,11 @@ export class ClusterClient extends TremulaOperations {
     slots: Array<number | null>,
     indices: number[],
     results: TremulaValue[],
-  ): Promise<{ failedIndices: number[]; temporaryError: Error | null }> {
+  ): Promise<{
+    failedIndices: number[];
+    temporaryError: Error | null;
+    finalError: Error | null;
+  }> {
     const groups = this.groupByTarget(snap, requests, slots, indices);
     const failedIndices: number[] = [];
     let temporaryError: Error | null = null;
@@ -599,45 +623,47 @@ export class ClusterClient extends TremulaOperations {
       entries.map(async ([node, groupIndices]) => {
         const batch = groupIndices.map((idx) => requests[idx]!);
         try {
-          const batchRes = await this.sendTo(node, (client) => client.pipeline(batch));
-          return { groupIndices, values: batchRes, error: null as Error | null };
+          const replies = await this.sendTo(node, async (client) => {
+            const outcomes = await client._pipelineOutcomes(batch);
+            const error = decidingError(outcomes);
+            if (this.isConnectionFailure(error)) this.failedNodes.set(node.id, nowMs());
+            return outcomes;
+          });
+          return { groupIndices, replies };
         } catch (err) {
-          return {
-            groupIndices,
-            values: null,
-            error: err instanceof Error ? err : new Error(String(err)),
-          };
+          const error = err instanceof Error ? err : new Error(String(err));
+          return { groupIndices, replies: batch.map((): PipelineOutcome => ({ error })) };
         }
       }),
     );
 
     const now = nowMs();
-    for (const outcome of outcomes) {
-      if (outcome.values !== null) {
-        for (let i = 0; i < outcome.groupIndices.length; i++) {
-          const originalIdx = outcome.groupIndices[i]!;
-          results[originalIdx] = outcome.values[i]!;
-          const req = requests[originalIdx]!;
-          const slot = slots[originalIdx]!;
-          if (isWriteOp(req.op) && slot !== null && slot >= 0 && slot < snap.lastWritten.length) {
-            snap.lastWritten[slot] = now;
-          }
+    for (const { groupIndices, replies } of outcomes) {
+      const error = decidingError(replies);
+      const again = error !== undefined && this.isTemporary(error);
+      if (error && !again) finalError = error;
+      groupIndices.forEach((index, i) => {
+        const req = requests[index]!;
+        const reply = replies[i];
+        if (again && !(isRollBack(req) && reply && !this.isUnsent(reply.error))) {
+          // All of the group, to keep the order. What was done already is recognised by its `write_id`.
+          failedIndices.push(index);
+          return;
         }
-      } else if (outcome.error) {
-        if (this.isTemporary(outcome.error)) {
-          temporaryError = outcome.error;
-          failedIndices.push(...outcome.groupIndices);
-        } else {
-          finalError = outcome.error;
+        // The error of another request says nothing about whether this one was carried out.
+        if (again && reply?.error) finalError = reply.error;
+        if (!reply || reply.error) return;
+        results[index] = reply.value!;
+        const slot = slots[index]!;
+        if (isWriteOp(req.op) && slot !== null && slot >= 0 && slot < snap.lastWritten.length) {
+          snap.lastWritten[slot] = now;
         }
-      }
+      });
+      if (again) temporaryError = error;
     }
 
-    if (finalError) {
-      throw finalError;
-    }
     failedIndices.sort((a, b) => a - b);
-    return { failedIndices, temporaryError };
+    return { failedIndices, temporaryError, finalError };
   }
 
   private groupByTarget(
@@ -752,7 +778,10 @@ export class ClusterClient extends TremulaOperations {
     this.outstanding.add(token);
     this.ensureWatcher();
     try {
-      const client = await this.peers.get(node);
+      const client = await this.peers.get(node).catch((err: unknown) => {
+        if (this.isConnectionFailure(err)) this.unsent.add(err as object);
+        throw err;
+      });
       return await fn(client);
     } catch (err) {
       if (this.isConnectionFailure(err)) {
@@ -825,6 +854,11 @@ export class ClusterClient extends TremulaOperations {
 
   private isConnectionFailure(err: unknown): boolean {
     return err instanceof ConnectionError || err instanceof NotSentError;
+  }
+
+  /** Whether a request with this error certainly hasn't reached a node. */
+  private isUnsent(err: unknown): boolean {
+    return err instanceof NotSentError || this.unsent.has(err as object);
   }
 
   private isTemporary(err: unknown): boolean {
