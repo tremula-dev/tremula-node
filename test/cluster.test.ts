@@ -14,7 +14,7 @@ import {
   type InferModel,
 } from "../src/index.js";
 
-const DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
+const DEFAULT_BIN = path.resolve("../tremula/bin/tremula");
 const TREMULA_BIN = process.env["TREMULA_BIN"] ?? DEFAULT_BIN;
 const HAS_BINARY = fs.existsSync(TREMULA_BIN);
 

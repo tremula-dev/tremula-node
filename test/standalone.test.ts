@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
 import {
@@ -18,7 +19,7 @@ import {
   type StandardSchemaV1,
 } from "../src/index.js";
 
-const DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
+const DEFAULT_BIN = path.resolve("../tremula/bin/tremula");
 const TREMULA_BIN = process.env["TREMULA_BIN"] ?? DEFAULT_BIN;
 const HAS_BINARY = fs.existsSync(TREMULA_BIN);
 
