@@ -72,6 +72,16 @@ export function decidingError(outcomes: PipelineOutcome[]): Error | undefined {
 }
 
 /**
+ * The error of something of which a part, or an earlier attempt, may have been sent. A
+ * `NotSentError` would promise that it had no effect.
+ */
+export function maybeSent(error: unknown): unknown {
+  return error instanceof NotSentError
+    ? new ConnectionError(error.message, { cause: error })
+    : error;
+}
+
+/**
  * Async multiplexed binary CBOR client for Tremula.
  *
  * A single connection can run concurrent requests, coalesced pipelines, and live
@@ -226,7 +236,10 @@ export class Client extends ConnectionOperations {
   async pipeline(requests: WireRequest[]): Promise<TremulaValue[]> {
     const outcomes = await this._pipelineOutcomes(requests);
     const error = decidingError(outcomes);
-    if (error) throw error;
+    if (error) {
+      const sent = outcomes.some((outcome) => !(outcome.error instanceof NotSentError));
+      throw sent ? maybeSent(error) : error;
+    }
     return outcomes.map((outcome) => outcome.value!);
   }
 
