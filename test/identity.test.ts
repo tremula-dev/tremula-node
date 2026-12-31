@@ -38,6 +38,8 @@ class FakeServer {
   readonly failures: Array<"TRYAGAIN" | "hang up" | "ignore" | "ok"> = [];
   port = 0;
   connections = 0;
+  /** The nodes of its cluster. */
+  nodes: FakeServer[] = [this];
   private readonly sockets = new Set<net.Socket>();
   private readonly server = net.createServer((socket) => {
     this.sockets.add(socket);
@@ -100,7 +102,12 @@ class FakeServer {
       slot_count: 256,
       default_depth: 1,
       rules: {},
-      nodes: { n1: { name: "n1", host: "127.0.0.1", port: this.port } },
+      nodes: Object.fromEntries(
+        this.nodes.map(({ port }, i) => [
+          `n${i + 1}`,
+          { name: `n${i + 1}`, host: "127.0.0.1", port },
+        ]),
+      ),
       slots: Array.from({ length: 256 }, () => ({ primary: "n1", in_sync: [] })),
     };
   }
@@ -456,6 +463,30 @@ describe("ClusterClient and what must not be repeated", () => {
       server.failures.push("ignore", "hang up");
       await assert.rejects(() => cluster.pipeline([change, write]), ConnectionError);
       assert.deepEqual(ops(), [op, "set", "set"]);
+    }
+  });
+
+  it("sends everything for plugins in a pipeline to one node, in its order", async () => {
+    const nodes = [server, new FakeServer(), new FakeServer()];
+    await Promise.all(nodes.slice(1).map((node) => node.start()));
+    for (const node of nodes) node.nodes = nodes;
+    try {
+      await cluster.refresh();
+      const names = ["put", "attach", "list", "attach", "detach", "prune"].map((n) => `plugin.${n}`);
+      for (let i = 0; i < 10; i++) {
+        await cluster.pipeline(names.flatMap((op) => [{ op }, { op: "get", path: `k${i}` }]));
+        const seen = nodes.map((node) =>
+          node.seen.splice(0).flatMap(({ op }) => (op.startsWith("plugin.") ? [op] : [])),
+        );
+        assert.deepEqual(
+          seen.filter((ops) => ops.length > 0),
+          [names],
+        );
+      }
+    } finally {
+      await cluster.close();
+      server.nodes = [server];
+      await Promise.all(nodes.slice(1).map((node) => node.stop()));
     }
   });
 

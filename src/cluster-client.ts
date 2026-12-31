@@ -713,12 +713,16 @@ export class ClusterClient extends TremulaOperations {
       }
     }
 
+    // Those for plugins have no slot. Their order matters, so all of them go to one node.
+    const isForPlugins = (idx: number) => requests[idx]!.op.startsWith("plugin.");
+    if (indices.some(isForPlugins)) writtenSlots.add(null);
+
     const slotTargets = new Map<number | null, NodeInfo>();
     const groups = new Map<NodeInfo, number[]>();
 
     for (const idx of indices) {
       const req = requests[idx]!;
-      const slot = slots[idx]!;
+      const slot = isForPlugins(idx) ? null : slots[idx]!;
       let node: NodeInfo;
       if (writtenSlots.has(slot)) {
         let pinned = slotTargets.get(slot);
