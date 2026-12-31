@@ -498,6 +498,54 @@ describe("ClusterClient and what must not be repeated", () => {
     }
   });
 
+  it("rejects once if the connection ends before everything is written", async () => {
+    const unhandled: unknown[] = [];
+    const record = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", record);
+    const deaf = net.createServer((socket) => {
+      socket.pause();
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => deaf.listen(0, "127.0.0.1", resolve));
+    const { port } = deaf.address() as net.AddressInfo;
+    try {
+      const large = { op: "set", path: "a", value: Buffer.alloc(30_000_000) };
+      for (const send of [
+        (client: Client) => client.request(large),
+        (client: Client) => client.request(large, { timeoutMs: 20 }),
+        (client: Client) => client.subscribe(large),
+        (client: Client) => client.pipeline([large]),
+      ]) {
+        const client = await Client.connect({ host: "127.0.0.1", port });
+        const sending = assert.rejects(() => send(client), ConnectionError);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await client.close();
+        await sending;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", record);
+      deaf.close();
+    }
+  });
+
+  it("ends the connection if it can't tell whether there is a subscription", async () => {
+    const broken = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () =>
+        socket.write(encodeFrame(FrameType.Response, 1, Buffer.from([0xff]))),
+      );
+    });
+    await new Promise<void>((resolve) => broken.listen(0, "127.0.0.1", resolve));
+    const { port } = broken.address() as net.AddressInfo;
+    const client = await Client.connect({ host: "127.0.0.1", port });
+    // Otherwise, its events could be taken for those of another one with the same id.
+    await assert.rejects(() => client.subscribe({ op: "watch", path: "a" }));
+    assert.ok(client.closed);
+    broken.close();
+  });
+
   it("doesn't claim it for a pipeline of which a portion was sent", async () => {
     const client = await Client.connect({ host: "127.0.0.1", port: server.port });
     const inner = client as unknown as {
