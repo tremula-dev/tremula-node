@@ -58,31 +58,33 @@ async function stopProcess(proc: ChildProcess, signal: NodeJS.Signals = "SIGTERM
   }
 }
 
+async function isReady(port: number, size: number): Promise<boolean> {
+  try {
+    const c = await Client.connect({ host: "127.0.0.1", port, connectTimeoutMs: 500 });
+    try {
+      const topo = await c.clusterTopology();
+      const nodes = topo["nodes"] as Record<string, Record<string, unknown>> | undefined;
+      const slots = topo["slots"] as Array<Record<string, unknown>> | undefined;
+      const activeCount = nodes ? Object.values(nodes).filter((n) => !n["suspended"]).length : 0;
+      const allAssigned =
+        Array.isArray(slots) &&
+        slots.length > 0 &&
+        slots.every((s) => typeof s["primary"] === "string");
+      return activeCount === size && allAssigned;
+    } finally {
+      await c.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 async function waitForClusterReady(ports: number[], timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const c = await Client.connect({ host: "127.0.0.1", port: ports[0]!, connectTimeoutMs: 500 });
-      try {
-        const topo = await c.clusterTopology();
-        const nodes = topo["nodes"] as Record<string, Record<string, unknown>> | undefined;
-        const slots = topo["slots"] as Array<Record<string, unknown>> | undefined;
-        const activeCount = nodes
-          ? Object.values(nodes).filter((n) => !n["suspended"]).length
-          : 0;
-        const allAssigned =
-          Array.isArray(slots) &&
-          slots.length > 0 &&
-          slots.every((s) => typeof s["primary"] === "string");
-        if (activeCount === ports.length && allAssigned) {
-          return;
-        }
-      } finally {
-        await c.close();
-      }
-    } catch {
-      // retry
-    }
+    // Each of them, because some hear of a change a little later.
+    const ready = await Promise.all(ports.map((port) => isReady(port, ports.length)));
+    if (ready.every(Boolean)) return;
     await delay(100);
   }
   throw new Error(`3-node cluster did not become ready within ${timeoutMs}ms`);

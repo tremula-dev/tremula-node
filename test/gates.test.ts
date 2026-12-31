@@ -66,15 +66,15 @@ class Nodes {
       ),
     );
     const deadline = Date.now() + 20_000;
-    while (!(await this.isReady())) {
+    while (!(await Promise.all(this.ports.map((port) => this.isReady(port)))).every(Boolean)) {
       if (Date.now() > deadline) throw new Error("The nodes did not become ready");
       await delay(100);
     }
   }
 
-  private async isReady(): Promise<boolean> {
+  private async isReady(port: number): Promise<boolean> {
     try {
-      const client = await Client.connect({ port: this.ports[0], connectTimeoutMs: 500 });
+      const client = await Client.connect({ port, connectTimeoutMs: 500 });
       try {
         const topology = await client.clusterTopology();
         return (
