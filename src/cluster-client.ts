@@ -149,10 +149,8 @@ function nowMs(): number {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
-  });
+  // Without `unref`, because this can be all that keeps the process alive while no node can be reached.
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function shuffle<T>(arr: readonly T[]): T[] {
@@ -406,8 +404,10 @@ export class ClusterClient extends TremulaOperations {
       }
       if (resolvedTopology !== null) break;
       const waitMs = candidates.length > 0 ? HEDGE_MS : TOPOLOGY_TIMEOUT_MS;
+      let timedOut = false;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
+          timedOut = true;
           if (notifyProgress === onDone) notifyProgress = null;
           resolve();
         }, waitMs);
@@ -418,10 +418,8 @@ export class ClusterClient extends TremulaOperations {
         };
         notifyProgress = onDone;
       });
-      if (candidates.length === 0 && resolvedTopology === null && inflight.size > 0) {
-        // Wait for remaining inflight up to the timeout window; if timer expired, stop waiting.
-        break;
-      }
+      // One that has failed doesn't keep the others from answering.
+      if (timedOut && candidates.length === 0) break;
     }
 
     if (resolvedTopology !== null) {
