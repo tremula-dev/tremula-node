@@ -434,7 +434,85 @@ describe("ClusterClient and what must not be repeated", () => {
     // Lost along with an earlier one: it may have been sent.
     server.failures.push("hang up");
     await assert.rejects(() => cluster.pipeline([write, back]), ConnectionError);
-    assert.deepEqual(ops(), ["set"]);
+    assert.deepEqual(ops(), ["set", "set"]);
+  });
+
+  it("repeats nothing in a pipeline that changes plugins", async () => {
+    const attach = { op: "plugin.attach", opts: { pattern: "a.*", name: "x" } };
+    // Attaching again would undo the roll back.
+    server.failures.push("TRYAGAIN", "ok", "TRYAGAIN");
+    await assert.rejects(() => cluster.pipeline([attach, back, write]), { code: "TRYAGAIN" });
+    assert.deepEqual(ops(), ["plugin.attach", "plugin.attach", "set", "set"]);
+
+    for (const op of ["plugin.attach", "plugin.detach", "plugin.prune"]) {
+      const change = { op, opts: attach.opts };
+      server.seen.length = 0;
+      server.failures.push("ok", "TRYAGAIN", "TRYAGAIN");
+      assert.equal((await cluster.pipeline([change, write])).length, 2);
+      assert.deepEqual(ops(), [op, "set", "set", "set"]);
+
+      // The answer to the first one is lost.
+      server.seen.length = 0;
+      server.failures.push("ignore", "hang up");
+      await assert.rejects(() => cluster.pipeline([change, write]), ConnectionError);
+      assert.deepEqual(ops(), [op, "set", "set"]);
+    }
+  });
+
+  it("sends the rest of a long pipeline after a plugin change that has failed", async () => {
+    const pings = Array.from({ length: 16_383 }, () => ({ op: "ping" }));
+    server.failures.push("TRYAGAIN");
+    await assert.rejects(() => cluster.pipeline([{ op: "plugin.prune" }, ...pings, write]), {
+      code: "TRYAGAIN",
+    });
+    assert.equal(ops().filter((op) => op === "plugin.prune").length, 1);
+    assert.equal(ops().filter((op) => op === "set").length, 1);
+  });
+
+  it("doesn't claim that nothing was sent after an attempt that was", async () => {
+    const lost = (err: unknown) =>
+      err instanceof ConnectionError && err.cause instanceof NotSentError;
+    for (const action of [
+      () => cluster.get("a"),
+      () => cluster.set("a", 1),
+      () => cluster.pipeline([write]),
+    ]) {
+      for (const sent of [true, false]) {
+        await cluster.close();
+        cluster = await ClusterClient.connect({ seeds: [["127.0.0.1", server.port]] });
+        const { peers } = cluster as unknown as {
+          peers: { get: (node: unknown) => Promise<Client> };
+        };
+        const get = peers.get.bind(peers);
+        let attempts = 0;
+        peers.get = (node) => {
+          if (sent && ++attempts === 1) return get(node);
+          void cluster.close();
+          return Promise.reject(new NotSentError("dropped"));
+        };
+        if (sent) server.failures.push("TRYAGAIN");
+        await assert.rejects(action, sent ? lost : NotSentError);
+        assert.equal(server.seen.length, sent ? 1 : 0);
+        server.seen.length = 0;
+      }
+    }
+  });
+
+  it("doesn't claim it for a pipeline of which a portion was sent", async () => {
+    const client = await Client.connect({ host: "127.0.0.1", port: server.port });
+    const inner = client as unknown as {
+      pipelineBatch: (batch: unknown[]) => Promise<unknown[]>;
+    };
+    const send = inner.pipelineBatch.bind(client);
+    inner.pipelineBatch = async (batch) => {
+      const outcomes = await send(batch);
+      client.close();
+      return outcomes;
+    };
+    const pings = Array.from({ length: 16_385 }, () => ({ op: "ping" }));
+    await assert.rejects(() => client.pipeline(pings), ConnectionError);
+    assert.equal(server.seen.length, 16_384);
+    await assert.rejects(() => client.pipeline(pings), NotSentError);
   });
 
   it("repeats it if an earlier portion of a pipeline has kept it from being sent", async () => {

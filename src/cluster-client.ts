@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type tls from "node:tls";
 import type { TremulaArray, TremulaMap, TremulaValue, WireRequest } from "./cbor.js";
-import { Client, decidingError, type PipelineOutcome } from "./client.js";
+import { Client, decidingError, maybeSent, type PipelineOutcome } from "./client.js";
 import { ClientError, ConnectionError, NotSentError, TremulaError } from "./errors.js";
 import { IdentifiedClusterClient, type IdentityValue } from "./identified-client.js";
 import { TremulaOperations, type PathArg } from "./operations.js";
@@ -70,6 +70,14 @@ export function isWriteOp(op: string): boolean {
 function isRollBack(req: WireRequest): boolean {
   const former = req.opts?.["former"];
   return req.op === "plugin.attach" && former !== undefined && former !== null && former !== false;
+}
+
+/**
+ * Whether a request changes plugins. In a pipeline, such a request must not be repeated once it may
+ * have been sent: after an attach and a roll back, a repeated attach would undo the roll back.
+ */
+function changesPlugins(req: WireRequest): boolean {
+  return req.op === "plugin.attach" || req.op === "plugin.detach" || req.op === "plugin.prune";
 }
 
 /**
@@ -518,6 +526,7 @@ export class ClusterClient extends TremulaOperations {
     }
 
     let attempts = 0;
+    let sent = false;
     for (;;) {
       attempts++;
       try {
@@ -526,13 +535,14 @@ export class ClusterClient extends TremulaOperations {
         const node = this.target(snap, req, slot, false);
         return await this.sendTo(node, (client) => client.request(req));
       } catch (err) {
+        sent ||= !this.isUnsent(err);
         if (
           !this.isTemporary(err) ||
           this._closed ||
           attempts >= READ_ATTEMPTS ||
           (isRollBack(req) && !this.isUnsent(err))
         ) {
-          throw err;
+          throw sent ? maybeSent(err) : err;
         }
       }
       await this.tryElsewhere(attempts);
@@ -561,6 +571,9 @@ export class ClusterClient extends TremulaOperations {
   /**
    * Sends a batch of requests across cluster nodes in parallel while preserving
    * per-slot ordering, returning results in the original order.
+   *
+   * What changes plugins isn't repeated if it may have been carried out. After an error,
+   * `pluginList` tells whether it was.
    */
   async pipeline(requests: WireRequest[]): Promise<TremulaValue[]> {
     if (this._closed) {
@@ -572,7 +585,9 @@ export class ClusterClient extends TremulaOperations {
     const initialSnap = this.snapshot;
     const initialSlots = requests.map((r) => this.slotOf(r, initialSnap.router));
     let remaining = requests.map((_, idx) => idx);
-    let failure: Error | null = null;
+    let failure: unknown = null;
+    let pluginFailure: Error | null = null;
+    let sent = false;
 
     await this.withWriteIds(requests, initialSlots, async (identified) => {
       await this.repeatUntilDone(async () => {
@@ -581,24 +596,20 @@ export class ClusterClient extends TremulaOperations {
           cur.router === initialSnap.router
             ? initialSlots
             : requests.map((r) => this.slotOf(r, cur.router));
-        const { failedIndices, temporaryError, finalError } = await this.runPipelineGroups(
-          cur,
-          identified,
-          curSlots,
-          remaining,
-          results,
-        );
-        // Not thrown here, because even TRYAGAIN can be final.
-        failure = finalError;
-        if (finalError) return;
-        remaining = failedIndices;
-        if (temporaryError) {
-          throw temporaryError;
-        }
+        const attempt = await this.runPipelineGroups(cur, identified, curSlots, remaining, results);
+        sent ||= attempt.sent;
+        // Not thrown here, because even TRYAGAIN is final for these, and the others go on.
+        pluginFailure ??= attempt.pluginError;
+        if (attempt.finalError) throw attempt.finalError;
+        remaining = attempt.failedIndices;
+        if (attempt.temporaryError) throw attempt.temporaryError;
+      }).catch((err: unknown) => {
+        failure = err;
       });
     });
 
-    if (failure) throw failure;
+    failure = pluginFailure ?? failure;
+    if (failure) throw sent ? maybeSent(failure) : failure;
     return results;
   }
 
@@ -612,11 +623,15 @@ export class ClusterClient extends TremulaOperations {
     failedIndices: number[];
     temporaryError: Error | null;
     finalError: Error | null;
+    pluginError: Error | null;
+    sent: boolean;
   }> {
     const groups = this.groupByTarget(snap, requests, slots, indices);
     const failedIndices: number[] = [];
     let temporaryError: Error | null = null;
     let finalError: Error | null = null;
+    let pluginError: Error | null = null;
+    let sent = false;
 
     const entries = Array.from(groups.entries());
     const outcomes = await Promise.all(
@@ -639,31 +654,50 @@ export class ClusterClient extends TremulaOperations {
 
     const now = nowMs();
     for (const { groupIndices, replies } of outcomes) {
-      const error = decidingError(replies);
-      const again = error !== undefined && this.isTemporary(error);
-      if (error && !again) finalError = error;
+      const others: Array<{ index: number; reply: PipelineOutcome | undefined }> = [];
+      let refusal: Error | undefined;
       groupIndices.forEach((index, i) => {
-        const req = requests[index]!;
         const reply = replies[i];
-        if (again && !(isRollBack(req) && reply && !this.isUnsent(reply.error))) {
-          // All of the group, to keep the order. What was done already is recognised by its `write_id`.
-          failedIndices.push(index);
-          return;
-        }
-        // The error of another request says nothing about whether this one was carried out.
-        if (again && reply?.error) finalError = reply.error;
-        if (!reply || reply.error) return;
-        results[index] = reply.value!;
-        const slot = slots[index]!;
-        if (isWriteOp(req.op) && slot !== null && slot >= 0 && slot < snap.lastWritten.length) {
-          snap.lastWritten[slot] = now;
+        const wasSent = reply !== undefined && !this.isUnsent(reply.error);
+        if (wasSent) sent = true;
+        if (!wasSent || !changesPlugins(requests[index]!)) {
+          others.push({ index, reply });
+        } else if (reply.error) {
+          refusal ??= reply.error;
+        } else {
+          results[index] = reply.value!;
         }
       });
-      if (again) temporaryError = error;
+      if (refusal) pluginError ??= refusal;
+
+      const answered = others.flatMap(({ reply }) => (reply ? [reply] : []));
+      // Those without an outcome were kept from being sent by an error of another one.
+      const error =
+        decidingError(answered) ?? (answered.length < others.length ? refusal : undefined);
+      if (error && this.isTemporary(error)) {
+        // All of them, to keep the order. What was done already is recognised by its `write_id`.
+        for (const { index } of others) failedIndices.push(index);
+        temporaryError = error;
+        continue;
+      }
+      if (error) finalError = error;
+      for (const { index, reply } of others) {
+        if (!reply || reply.error) continue;
+        results[index] = reply.value!;
+        const slot = slots[index]!;
+        if (
+          isWriteOp(requests[index]!.op) &&
+          slot !== null &&
+          slot >= 0 &&
+          slot < snap.lastWritten.length
+        ) {
+          snap.lastWritten[slot] = now;
+        }
+      }
     }
 
     failedIndices.sort((a, b) => a - b);
-    return { failedIndices, temporaryError, finalError };
+    return { failedIndices, temporaryError, finalError, pluginError, sent };
   }
 
   private groupByTarget(
@@ -746,18 +780,20 @@ export class ClusterClient extends TremulaOperations {
     const deadline =
       this.writeTimeoutMs !== undefined ? nowMs() + this.writeTimeoutMs : undefined;
     let attempts = 0;
+    let sent = false;
     for (;;) {
       attempts++;
       try {
         await fn();
         return;
       } catch (err) {
+        sent ||= !this.isUnsent(err);
         if (
           !this.isTemporary(err) ||
           this._closed ||
           (deadline !== undefined && nowMs() > deadline)
         ) {
-          throw err;
+          throw sent ? maybeSent(err) : err;
         }
       }
       await this.tryElsewhere(attempts);
