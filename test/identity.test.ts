@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import net from "node:net";
-import { after, afterEach, before, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import {
   Client,
   ClusterClient,
@@ -14,6 +14,8 @@ import {
   encodeError,
   encodeFrame,
   isWriteOp,
+  ConnectionError,
+  NotSentError,
   t,
   type IdentifiedClient,
   type IdentifiedClusterClient,
@@ -33,11 +35,13 @@ interface Seen {
 class FakeServer {
   readonly seen: Seen[] = [];
   /** What to do with the next requests instead. */
-  readonly failures: Array<"TRYAGAIN" | "hang up"> = [];
+  readonly failures: Array<"TRYAGAIN" | "hang up" | "ignore" | "ok"> = [];
   port = 0;
+  connections = 0;
   private readonly sockets = new Set<net.Socket>();
   private readonly server = net.createServer((socket) => {
     this.sockets.add(socket);
+    this.connections++;
     socket.on("close", () => this.sockets.delete(socket));
     socket.on("error", () => {});
     const decoder = new FrameDecoder();
@@ -59,12 +63,13 @@ class FakeServer {
         });
         const failure = this.failures.shift();
         if (failure === "hang up") {
-          socket.destroy();
+          // After what was answered before.
+          socket.end();
           return;
         }
-        if (noReply) continue;
+        if (noReply || failure === "ignore") continue;
         socket.write(
-          failure
+          failure === "TRYAGAIN"
             ? encodeFrame(FrameType.Error, frame.id, encodeError(failure, "not now"))
             : encodeFrame(FrameType.Response, frame.id, encodeCbor(this.answer(op as string))),
         );
@@ -353,5 +358,111 @@ describe("withIdentity on the wire", () => {
         ["call", "a.b.go", { n: 1 }, { consistency: "eventual" }],
       ],
     );
+  });
+});
+
+describe("ClusterClient and what must not be repeated", () => {
+  const server = new FakeServer();
+  let cluster: ClusterClient;
+
+  before(() => server.start());
+  after(() => server.stop());
+  beforeEach(async () => {
+    server.seen.length = 0;
+    server.failures.length = 0;
+    cluster = await ClusterClient.connect({ seeds: [["127.0.0.1", server.port]] });
+  });
+  afterEach(() => cluster.close());
+
+  const back = { op: "plugin.attach", opts: { pattern: "a.*", name: "x", former: true } };
+  const write = { op: "set", path: "a", value: 1 };
+  const ops = () => server.seen.map((request) => request.op);
+
+  it("sends a roll back only once if it may have been carried out", async () => {
+    for (const failure of ["TRYAGAIN", "hang up"] as const) {
+      const actions = [
+        () => cluster.pluginRollBack("a.*", "x"),
+        () => cluster.withIdentity("ann").pluginRollBack("a.*", "x", { force: true }),
+        () => cluster.call("plugin.attach", null, null, back.opts),
+        () => cluster.request(back),
+        () => cluster.pipeline([back]),
+      ];
+      for (const action of actions) {
+        server.failures.push(failure);
+        await assert.rejects(
+          action,
+          failure === "TRYAGAIN" ? { code: "TRYAGAIN" } : (err) => err instanceof ConnectionError,
+        );
+        assert.deepEqual(ops(), ["plugin.attach"]);
+        server.seen.length = 0;
+      }
+      // Attaching one twice does no harm.
+      server.failures.push(failure);
+      await cluster.pluginAttach("a.*", "x");
+      assert.equal(server.seen.length, 2);
+      server.seen.length = 0;
+    }
+  });
+
+  it("repeats it if there was no connection", async () => {
+    const { peers } = cluster as unknown as { peers: { get: (node: unknown) => Promise<Client> } };
+    const get = peers.get.bind(peers);
+    for (const action of [() => cluster.request(back), () => cluster.pipeline([back, write])]) {
+      let attempts = 0;
+      peers.get = (node) =>
+        ++attempts === 1 ? Promise.reject(new ConnectionError("refused")) : get(node);
+      await action();
+      assert.equal(ops().filter((op) => op === "plugin.attach").length, 1);
+      assert.ok(attempts > 1);
+      server.seen.length = 0;
+    }
+  });
+
+  it("judges each request of a pipeline by its own error", async () => {
+    // The roll back was answered, and the other one wasn't.
+    for (const failure of ["TRYAGAIN", "hang up"] as const) {
+      server.failures.push("ok", failure);
+      assert.deepEqual(await cluster.pipeline([back, write]), [{}, {}]);
+      assert.deepEqual(ops(), ["plugin.attach", "set", "set"]);
+      server.seen.length = 0;
+
+      server.failures.push(failure);
+      await assert.rejects(() => cluster.pipeline([back, write]));
+      assert.equal(ops().filter((op) => op === "plugin.attach").length, 1);
+      server.seen.length = 0;
+    }
+    // Lost along with an earlier one: it may have been sent.
+    server.failures.push("hang up");
+    await assert.rejects(() => cluster.pipeline([write, back]), ConnectionError);
+    assert.deepEqual(ops(), ["set"]);
+  });
+
+  it("repeats it if an earlier portion of a pipeline has kept it from being sent", async () => {
+    const pings = Array.from({ length: 16_384 }, () => ({ op: "ping" }));
+    server.failures.push("TRYAGAIN");
+    assert.equal((await cluster.pipeline([...pings, back])).length, 16_385);
+    assert.equal(ops().filter((op) => op === "plugin.attach").length, 1);
+  });
+
+  it("doesn't connect again once it is closed", async () => {
+    server.failures.push("ignore", "ignore", "ignore");
+    const waiting = [cluster.get("a"), cluster.set("a", 1), cluster.pipeline([write])];
+    const settled = Promise.allSettled(waiting);
+    while (server.seen.length < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+    const { connections } = server;
+    await cluster.close();
+    for (const result of await settled) assert.equal(result.status, "rejected");
+    for (const action of [
+      () => cluster.get("a"),
+      () => cluster.set("a", 1),
+      () => cluster.pipeline([write]),
+      () => cluster.withIdentity("ann").get("a"),
+      () => cluster.refresh(),
+    ]) {
+      await assert.rejects(action, NotSentError);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(server.connections, connections);
+    assert.equal(server.seen.length, 3);
   });
 });

@@ -52,6 +52,25 @@ interface PendingWaiter {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+/** What became of one request of a pipeline: `error` if it failed, or else `value`. */
+export interface PipelineOutcome {
+  value?: TremulaValue;
+  error?: Error;
+}
+
+/**
+ * The error of a pipeline as a whole: that of the connection, or else the first one.
+ *
+ * @internal
+ */
+export function decidingError(outcomes: PipelineOutcome[]): Error | undefined {
+  const failed = outcomes.filter((outcome) => outcome.error !== undefined);
+  const lost = failed.find(
+    ({ error }) => error instanceof ConnectionError || error instanceof NotSentError,
+  );
+  return (lost ?? failed[0])?.error;
+}
+
 /**
  * Async multiplexed binary CBOR client for Tremula.
  *
@@ -205,57 +224,69 @@ export class Client extends ConnectionOperations {
    * Sends multiple requests pipelined in a coalesced write and returns decoded results in order.
    */
   async pipeline(requests: WireRequest[]): Promise<TremulaValue[]> {
-    if (requests.length === 0) return [];
-    const results: TremulaValue[] = new Array(requests.length);
-    let offset = 0;
-    while (offset < requests.length) {
-      const count = Math.min(MAX_PIPELINE_BATCH, requests.length - offset);
-      const batch = requests.slice(offset, offset + count);
-      const batchResults = await this.pipelineBatch(batch);
-      for (let i = 0; i < count; i++) {
-        results[offset + i] = batchResults[i]!;
-      }
-      offset += count;
-    }
-    return results;
+    const outcomes = await this._pipelineOutcomes(requests);
+    const error = decidingError(outcomes);
+    if (error) throw error;
+    return outcomes.map((outcome) => outcome.value!);
   }
 
-  private async pipelineBatch(requests: WireRequest[]): Promise<TremulaValue[]> {
+  /**
+   * Like `pipeline`, but tells for each request what became of it. Requests are sent in portions, and none
+   * after one with an error. Those that were never sent for this reason are missing at the end.
+   *
+   * @internal
+   */
+  async _pipelineOutcomes(requests: WireRequest[]): Promise<PipelineOutcome[]> {
+    const outcomes: PipelineOutcome[] = [];
+    while (outcomes.length < requests.length && !decidingError(outcomes)) {
+      const batch = requests.slice(outcomes.length, outcomes.length + MAX_PIPELINE_BATCH);
+      for (const outcome of await this.pipelineBatch(batch)) outcomes.push(outcome);
+    }
+    return outcomes;
+  }
+
+  private async pipelineBatch(requests: WireRequest[]): Promise<PipelineOutcome[]> {
     if (this._closed) {
-      throw new NotSentError(this.closeReason ?? "Connection closed");
+      const error = new NotSentError(this.closeReason ?? "Connection closed");
+      return requests.map(() => ({ error }));
     }
-    const ids: number[] = new Array(requests.length);
-    const encodedFrames: Buffer[] = new Array(requests.length);
-    const framePromises: Array<Promise<Frame>> = new Array(requests.length);
+    const ids: number[] = [];
+    const encodedFrames: Buffer[] = [];
+    const replies: Array<Promise<PipelineOutcome>> = [];
 
     try {
-      for (let i = 0; i < requests.length; i++) {
-        const req = requests[i]!;
-        const id = this.allocateId();
-        ids[i] = id;
+      for (const req of requests) {
         const payload = encodeRequest(req);
-        encodedFrames[i] = encodeFrame(FrameType.Request, id, payload, FrameFlags.None);
-        framePromises[i] = new Promise<Frame>((resolve, reject) => {
-          this.pending.set(id, { resolve, reject });
-        });
+        const id = this.allocateId();
+        encodedFrames.push(encodeFrame(FrameType.Request, id, payload, FrameFlags.None));
+        ids.push(id);
+        replies.push(
+          new Promise<Frame>((resolve, reject) => {
+            this.pending.set(id, { resolve, reject });
+          }).then(
+            (frame) => {
+              try {
+                return { value: this.unwrapFrame(frame) };
+              } catch (err) {
+                return { error: err as Error };
+              }
+            },
+            (error: Error) => ({ error }),
+          ),
+        );
       }
     } catch (err) {
-      for (const id of ids) {
-        if (id !== undefined) this.pending.delete(id);
-      }
+      for (const id of ids) this.pending.delete(id);
       throw err;
     }
 
-    const combined = Buffer.concat(encodedFrames);
     try {
-      await this.writeBuffer(combined);
+      await this.writeBuffer(Buffer.concat(encodedFrames));
     } catch (err) {
+      // Nobody is left waiting after this. Some may have been answered already.
       this.shutDown(`Pipeline write failed: ${(err as Error).message}`);
-      throw err;
     }
-
-    const frames = await Promise.all(framePromises);
-    return frames.map((f) => this.unwrapFrame(f));
+    return Promise.all(replies);
   }
 
   // --- Live Push Subscriptions ---

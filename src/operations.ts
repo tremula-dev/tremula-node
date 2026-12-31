@@ -1005,7 +1005,8 @@ export abstract class TremulaOperations {
   }
 
   /**
-   * Goes back to the version of a plugin that was there before. Doing it twice leads back.
+   * Goes back to the version of a plugin that was there before. Doing it twice leads back, so a `ClusterClient`
+   * doesn't repeat it if it can't know whether it was done. `pluginList` tells after such an error.
    */
   async pluginRollBack(
     pattern: string,
