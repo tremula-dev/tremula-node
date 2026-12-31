@@ -82,6 +82,30 @@ export class ConnectionError extends TremulaError {
   }
 }
 
+export interface ValidationIssue {
+  readonly path?: string;
+  readonly message: string;
+}
+
+/**
+ * Raised when object mapping, hydration, or schema validation fails.
+ */
+export class ValidationError extends TremulaError {
+  readonly path: string | undefined;
+  readonly issues: ReadonlyArray<ValidationIssue>;
+
+  constructor(
+    message: string,
+    options?: ErrorOptions & { path?: string; issues?: ReadonlyArray<ValidationIssue> },
+  ) {
+    super(message, options);
+    this.path = options?.path;
+    this.issues = options?.issues ?? [
+      options?.path !== undefined ? { path: options.path, message } : { message },
+    ];
+  }
+}
+
 /**
  * Constructs the most specific `ClientError` subclass for a server error code.
  */

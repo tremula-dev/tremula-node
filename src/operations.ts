@@ -6,6 +6,17 @@ import {
   type TremulaValue,
   type WireRequest,
 } from "./cbor.js";
+import {
+  decodeWithSchemaAsync,
+  encodeWithSchemaAsync,
+  isModelCodec,
+  type Codec,
+  type DecodeSchema,
+  type ModelCodec,
+  type ParseSchema,
+  type SchemaLike,
+  type StandardSchemaV1,
+} from "./mapper.js";
 
 export type PathArg = string | Uint8Array;
 export type ReadConsistency = "eventual" | "primary";
@@ -258,8 +269,23 @@ export abstract class TremulaOperations {
 
   // --- Tree ---
 
-  get(path: PathArg, opts?: ReadOptions): Promise<TremulaValue> {
-    return this.call("get", path, undefined, buildCommonOpts(opts));
+  get<T = TremulaValue>(path: PathArg, opts?: ReadOptions): Promise<T> {
+    return this.call("get", path, undefined, buildCommonOpts(opts)) as Promise<T>;
+  }
+
+  /**
+   * Fetches the value at `path` and hydrates/validates it using a `defineModel` codec,
+   * `FieldCodec`, Standard Schema (`~standard`), or Zod-compatible `{ parse }` schema.
+   * Returns `null` if the path does not exist.
+   */
+  async getAs<T>(
+    path: PathArg,
+    schema: DecodeSchema<T>,
+    opts?: ReadOptions,
+  ): Promise<T | null> {
+    const raw = await this.call("get", path, undefined, buildCommonOpts(opts));
+    if (raw === null) return null;
+    return decodeWithSchemaAsync(schema, raw);
   }
 
   async getMeta(path: PathArg, opts?: ReadOptions): Promise<TremulaMap | null> {
@@ -283,6 +309,32 @@ export abstract class TremulaOperations {
     return (await this.call("set", path, value, finalizeOpts(wireOpts))) as boolean;
   }
 
+  /**
+   * Validates and encodes `value` via `codec` (or Standard Schema / `{ parse }` schema)
+   * and writes it to `path`.
+   */
+  setAs<T, TInput = T>(
+    path: PathArg,
+    value: TInput,
+    codec: Codec<T, TInput>,
+    opts?: SetOptions,
+  ): Promise<boolean>;
+  setAs<T>(
+    path: PathArg,
+    value: T,
+    schema: StandardSchemaV1<unknown, T> | ParseSchema<T>,
+    opts?: SetOptions,
+  ): Promise<boolean>;
+  async setAs<T, TInput = T>(
+    path: PathArg,
+    value: TInput | T,
+    codec: SchemaLike<T, TInput>,
+    opts?: SetOptions,
+  ): Promise<boolean> {
+    const wireValue = await encodeWithSchemaAsync(codec, value as TInput);
+    return this.set(path, wireValue, opts);
+  }
+
   async merge(path: PathArg, value: TremulaValue, opts?: MergeOptions): Promise<boolean> {
     const wireOpts: TremulaMap = {};
     if (opts) {
@@ -293,6 +345,40 @@ export abstract class TremulaOperations {
       if (opts.expiresAt !== undefined) wireOpts["expires_at"] = opts.expiresAt;
     }
     return (await this.call("merge", path, value, finalizeOpts(wireOpts))) as boolean;
+  }
+
+  /**
+   * Validates and encodes a full or partial model value via `codec` (applying field renaming
+   * on present fields for `ModelCodec`) and merges it into `path`.
+   */
+  mergeAs<T, TInput = T>(
+    path: PathArg,
+    value: Partial<TInput>,
+    codec: ModelCodec<T, TInput>,
+    opts?: MergeOptions,
+  ): Promise<boolean>;
+  mergeAs<T, TInput = T>(
+    path: PathArg,
+    value: TInput,
+    codec: Codec<T, TInput>,
+    opts?: MergeOptions,
+  ): Promise<boolean>;
+  mergeAs<T>(
+    path: PathArg,
+    value: T,
+    schema: StandardSchemaV1<unknown, T> | ParseSchema<T>,
+    opts?: MergeOptions,
+  ): Promise<boolean>;
+  async mergeAs<T, TInput = T>(
+    path: PathArg,
+    value: Partial<TInput> | TInput | T,
+    codec: ModelCodec<T, TInput> | SchemaLike<T, TInput>,
+    opts?: MergeOptions,
+  ): Promise<boolean> {
+    const wireValue = isModelCodec(codec)
+      ? codec.toPartialValue(value as Partial<TInput>)
+      : await encodeWithSchemaAsync(codec, value as TInput);
+    return this.merge(path, wireValue, opts);
   }
 
   async del(path: PathArg, opts?: WriteOptions): Promise<number> {

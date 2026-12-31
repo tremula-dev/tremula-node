@@ -4,7 +4,19 @@ import fs from "node:fs";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
-import { Client, ClientError, InvalidPathError, WrongTypeError } from "../src/index.js";
+import {
+  Client,
+  ClientError,
+  InvalidPathError,
+  TremulaError,
+  ValidationError,
+  WrongTypeError,
+  defineModel,
+  t,
+  type InferModel,
+  type ParseSchema,
+  type StandardSchemaV1,
+} from "../src/index.js";
 
 const DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
 const TREMULA_BIN = process.env["TREMULA_BIN"] ?? DEFAULT_BIN;
@@ -478,5 +490,112 @@ describe("Standalone Live Integration Tests", { skip: !HAS_BINARY }, () => {
     } finally {
       await stopProcess(authProc);
     }
+  });
+
+  it("supports typed object mapping (defineModel, surgical incr + getAs, mergeAs, Zod & Standard Schema)", async () => {
+    const MetaModel = defineModel({
+      ipAddr: t.field("ip_addr", t.string()),
+      region: t.string({ default: "us-east" }),
+    });
+
+    const SessionModel = defineModel({
+      userId: t.field("user_id", t.string()),
+      views: t.int({ default: 0 }),
+      active: t.bool({ default: true }),
+      createdAt: t.field("created_at", t.date()),
+      roles: t.set(t.string()),
+      token: t.optional(t.bytes()),
+      tags: t.array(t.string(), { default: () => [] }),
+      meta: t.optional(MetaModel),
+    });
+
+    type Session = InferModel<typeof SessionModel>;
+
+    const createdAt = new Date("2026-04-05T06:07:08.000Z");
+    const token = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+
+    assert.equal(
+      await client.setAs(
+        "sessions.s1",
+        {
+          userId: "alice",
+          createdAt,
+          roles: new Set(["admin", "member"]),
+          token,
+          meta: { ipAddr: "10.0.0.1" },
+        },
+        SessionModel,
+        { ttlMs: 60_000 },
+      ),
+      true,
+    );
+
+    // Wire layout uses renamed snake_case keys
+    assert.equal(await client.get<string>("sessions.s1.user_id"), "alice");
+
+    // Surgical server-side increment + partial mergeAs
+    assert.equal(await client.incr("sessions.s1.views"), 1);
+    assert.equal(await client.incr("sessions.s1.views", 4), 5);
+    assert.equal(
+      await client.mergeAs(
+        "sessions.s1",
+        { active: false, tags: ["vip"], meta: { ipAddr: "10.0.0.2", region: "eu-west" } },
+        SessionModel,
+      ),
+      true,
+    );
+
+    // Hydrate back as typed Session
+    const session: Session | null = await client.getAs("sessions.s1", SessionModel);
+    assert.ok(session !== null);
+    assert.equal(session.userId, "alice");
+    assert.equal(session.views, 5);
+    assert.equal(session.active, false);
+    assert.ok(session.createdAt instanceof Date);
+    assert.equal(session.createdAt.toISOString(), createdAt.toISOString());
+    assert.ok(session.roles instanceof Set);
+    assert.deepEqual(Array.from(session.roles).sort(), ["admin", "member"]);
+    assert.ok(session.token instanceof Uint8Array);
+    assert.deepEqual(session.token, token);
+    assert.deepEqual(session.tags, ["vip"]);
+    assert.deepEqual(session.meta, { ipAddr: "10.0.0.2", region: "eu-west" });
+
+    // Missing path returns null
+    assert.equal(await client.getAs("sessions.missing", SessionModel), null);
+
+    // Duck-typed Zod ({ parse }) & Standard Schema (~standard) against live data
+    const ZodMeta: ParseSchema<{ ip_addr: string; region: string }> = {
+      parse(input: unknown) {
+        const obj = input as Record<string, unknown>;
+        if (!obj || typeof obj["ip_addr"] !== "string" || typeof obj["region"] !== "string") {
+          throw new Error("invalid meta");
+        }
+        return { ip_addr: obj["ip_addr"], region: obj["region"] };
+      },
+    };
+    const stdViews: StandardSchemaV1<unknown, number> = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        validate(input: unknown) {
+          return typeof input === "number"
+            ? { value: input }
+            : { issues: [{ message: "expected number" }] };
+        },
+      },
+    };
+
+    assert.deepEqual(await client.getAs("sessions.s1.meta", ZodMeta), {
+      ip_addr: "10.0.0.2",
+      region: "eu-west",
+    });
+    assert.equal(await client.getAs("sessions.s1.views", stdViews), 5);
+
+    // Validation failure surfaces as ValidationError (instanceof TremulaError)
+    await client.set("sessions.broken", { user_id: 123, created_at: "bad" });
+    await assert.rejects(
+      () => client.getAs("sessions.broken", SessionModel),
+      (err: unknown) => err instanceof ValidationError && err instanceof TremulaError,
+    );
   });
 });

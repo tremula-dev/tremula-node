@@ -86,9 +86,63 @@ const batch = await cluster.pipeline([
 await cluster.close();
 ```
 
+## Object Mapping & Schema Validation
+
+Both `Client` and `ClusterClient` support three zero-dependency ways to map typed TypeScript objects:
+
+### 1. Declarative Models (`defineModel` + `t.*`)
+
+```ts
+import { defineModel, t, type InferModel } from "@tremula/client";
+
+const SessionModel = defineModel({
+  userId: t.field("user_id", t.string()),
+  views: t.int({ default: 0 }),
+  active: t.bool({ default: true }),
+  createdAt: t.field("created_at", t.date()),
+  roles: t.set(t.string()),
+  token: t.optional(t.bytes()),
+});
+
+type Session = InferModel<typeof SessionModel>;
+
+// Store typed object (defaulted fields optional on input; snake_case on the wire)
+await client.setAs(
+  "sessions.s1",
+  { userId: "alice", createdAt: new Date(), roles: new Set(["admin"]) },
+  SessionModel,
+  { ttlMs: 60_000 },
+);
+
+// Surgical server-side update + partial typed merge
+await client.incr("sessions.s1.views");
+await client.mergeAs("sessions.s1", { active: false }, SessionModel);
+
+// Hydrate & validate back as `Session | null`
+const session: Session | null = await client.getAs("sessions.s1", SessionModel);
+```
+
+Supported field helpers: `t.string()`, `t.int()`, `t.bigint()`, `t.float()`, `t.bool()`, `t.bytes()`, `t.date()`, `t.set(item)`, `t.array(item)`, `t.record(item)`, `t.enum([...])`, `t.nullable(item)`, `t.optional(item, defaultValue?)`, `t.default(item, value)`, `t.field("wire_name", codec)`, and nested `defineModel(...)` codecs. Validation failures throw `ValidationError` (a subclass of `TremulaError`).
+
+### 2. Standard Schema (`~standard`) & Zod / Valibot / ArkType
+
+Pass any Standard Schema v1 object (Zod 3.24+, Valibot 1.0+, ArkType 2.0+) or Zod-compatible `{ parse(input) }` schema directly to `getAs`, `setAs`, or `mergeAs`:
+
+```ts
+const user = await client.getAs("users.alice", UserSchema);
+await client.setAs("users.alice", { name: "Alice", age: 30 }, UserSchema);
+```
+
+### 3. Compile-Time Generics
+
+```ts
+const views = await client.get<number>("sessions.s1.views");
+```
+
 ## Features
 
 - **Zero runtime dependencies** — uses only Node.js built-ins (`node:net`, `node:tls`, `node:crypto`, `node:buffer`)
+- **Idiomatic TypeScript object mapping** — declarative `defineModel` + `t.*` codecs with full `InferModel<T>` inference, field renaming, defaults, nested models, `Date`/`Set`/`Uint8Array` hydration, plus native Standard Schema (`~standard`) and Zod-compatible `{ parse }` adapter support
 - **Self-contained restricted RFC 8949 CBOR codec** — supports `null`, `boolean`, `number`/`bigint` int64 & float64, `string`, `Uint8Array`/`Buffer`, arrays, maps, `Set` (Tag 258), and `Date` (Tag 0 RFC 3339 & Tag 1 epoch)
 - **Full multiplexed wire framing** — concurrent requests, out-of-order replies, `NO_REPLY`, coalesced pipelines, and live push subscriptions (`watch`, `streamFollow`, `liveQuery`)
 - **Complete Tremula command surface** — tree, atomic guarded batches, leases, lists, sets, sorted sets, streams & consumer groups, bloom filters, HyperLogLogs, time series, bitmaps, secondary indexes, sharding & cluster admin

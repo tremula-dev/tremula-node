@@ -8,7 +8,9 @@ export {
   ProtocolError,
   NotSentError,
   ConnectionError,
+  ValidationError,
   createClientError,
+  type ValidationIssue,
 } from "./errors.js";
 
 export {
@@ -52,6 +54,39 @@ export {
 } from "./router.js";
 
 export { Subscription, type TremulaEvent } from "./subscription.js";
+
+export {
+  t,
+  defineModel,
+  isModelCodec,
+  toTremulaValue,
+  decodeWithSchema,
+  decodeWithSchemaAsync,
+  encodeWithSchemaAsync,
+  type Codec,
+  type DecoderCodec,
+  type DecodeSchema,
+  type SchemaLike,
+  type FieldOptions,
+  type FieldCodec,
+  type AnyFieldCodec,
+  type ModelFields,
+  type ModelCodec,
+  type InferModel,
+  type InferModelInput,
+  type InferFieldsOutput,
+  type InferFieldsInput,
+  type Prettify,
+  type ParseSchema,
+  type StandardSchemaV1,
+  type StandardSchemaV1Props,
+  type StandardSchemaV1Types,
+  type StandardSchemaV1Result,
+  type StandardSchemaV1SuccessResult,
+  type StandardSchemaV1FailureResult,
+  type StandardSchemaV1Issue,
+  type StandardSchemaV1PathSegment,
+} from "./mapper.js";
 
 export {
   TremulaOperations,

@@ -6,7 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, before, describe, it } from "node:test";
-import { Client, ClusterClient } from "../src/index.js";
+import {
+  Client,
+  ClusterClient,
+  defineModel,
+  t,
+  type InferModel,
+} from "../src/index.js";
 
 const DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula";
 const TREMULA_BIN = process.env["TREMULA_BIN"] ?? DEFAULT_BIN;
@@ -164,6 +170,59 @@ describe("3-Node Cluster Integration Tests", { skip: !HAS_BINARY }, () => {
       { op: "get", path: "sessions.p2.v" },
     ]);
     assert.deepEqual(res, [true, true, 15, 27, 15, 27]);
+  });
+
+  it("supports typed object mapping (setAs, surgical incr, mergeAs, getAs) across the cluster", async () => {
+    const SessionModel = defineModel({
+      userId: t.field("user_id", t.string()),
+      views: t.int({ default: 0 }),
+      active: t.bool({ default: true }),
+      createdAt: t.field("created_at", t.date()),
+      roles: t.set(t.string()),
+      token: t.optional(t.bytes()),
+    });
+
+    type Session = InferModel<typeof SessionModel>;
+
+    const createdAt = new Date("2026-07-08T09:10:11.000Z");
+    const token = new Uint8Array([0xaa, 0xbb, 0xcc]);
+
+    assert.equal(
+      await cluster.setAs(
+        "sessions.typed1",
+        {
+          userId: "carol",
+          createdAt,
+          roles: new Set(["ops", "admin"]),
+          token,
+        },
+        SessionModel,
+        { consistency: "durable" },
+      ),
+      true,
+    );
+
+    // Surgical counter update & partial merge on the same slot
+    assert.equal(await cluster.incr("sessions.typed1.views", 1, { consistency: "durable" }), 1);
+    assert.equal(await cluster.incr("sessions.typed1.views", 2, { consistency: "durable" }), 3);
+    assert.equal(
+      await cluster.mergeAs("sessions.typed1", { active: false }, SessionModel, {
+        consistency: "durable",
+      }),
+      true,
+    );
+
+    const session: Session | null = await cluster.getAs("sessions.typed1", SessionModel);
+    assert.ok(session !== null);
+    assert.equal(session.userId, "carol");
+    assert.equal(session.views, 3);
+    assert.equal(session.active, false);
+    assert.ok(session.createdAt instanceof Date);
+    assert.equal(session.createdAt.toISOString(), createdAt.toISOString());
+    assert.ok(session.roles instanceof Set);
+    assert.deepEqual(Array.from(session.roles).sort(), ["admin", "ops"]);
+    assert.deepEqual(session.token, token);
+    assert.equal(await cluster.get<number>("sessions.typed1.views"), 3);
   });
 
   it("automatically retries and succeeds across single-node failover", async () => {
